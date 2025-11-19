@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# --------------------------------------------------------------------
+# yaxo - Yet Another XDG Opener
+#
+# Priority order:
+#   1) Config rules
+#   2) Desktop MIME/URL handlers
+#   3) default=
+#   4) launcher=
+#   5) xdg-open/gio fallback
+#
+# Config (~/.config/yaxo.rc) supports:
+#     mime:<full>
+#     major:<major>
+#     minor:<minor>
+#     ext:<ext>
+#     type:<type>
+#     url:<wildcard>
+#     launcher=<cmd>
+#     terminal=<cmd>
+#     default=<cmd>
+# --------------------------------------------------------------------
+
+set -euo pipefail
+IFS=$'\n\t'
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/yaxo.rc"
+config_exists=0
+
+launcher_cmd=""
+terminal_cmd=""
+default_cmd=""
+
+# --------------------------------------------------------------------
+# Logging
+# --------------------------------------------------------------------
+log_debug() {
+    [[ -n "${YAXO_DEBUG:-}" ]] && printf '[DEBUG] %s\n' "$*" >&2
+}
+log_error() {
+    printf '[ERROR] %s\n' "$*" >&2
+}
+
+# --------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------
+_wildcard_match() { case "$1" in $2) return 0 ;; *) return 1 ;; esac; }
+
+_get_mime() {
+    command -v file >/dev/null 2>&1 || { echo ""; return; }
+    file --mime-type -b -- "$1" 2>/dev/null || echo ""
+}
+
+get_major() { printf '%s' "${1%%/*}"; }
+get_minor() { printf '%s' "${1##*/}"; }
+
+get_ext() {
+    local f="$1"
+    [[ "$f" =~ ^https?:// ]] && { echo ""; return; }
+    local base="${f##*/}"
+    [[ "$base" == *.* ]] && echo "${base##*.}" || echo ""
+}
+
+get_type() {
+    local f="$1"
+    if [[ -d "$f" ]]; then echo "directory"
+    elif [[ -L "$f" ]]; then echo "symlink"
+    elif [[ -x "$f" ]]; then echo "executable"
+    else echo "file"
+    fi
+}
+
+_run_cmd() {
+    local cmd="$1"
+    local target="$2"
+
+    local esc
+    esc=$(printf "%s" "$target" | sed "s/'/'\\\\''/g")
+
+    cmd="${cmd//\{target\}/'$esc'}"
+    cmd="${cmd//%s/'$esc'}"
+
+    log_debug "RUN: $cmd"
+    eval "$cmd"
+}
+
+# --------------------------------------------------------------------
+# Load config metadata
+# --------------------------------------------------------------------
+parse_config_meta() {
+    if [[ -f "$CONFIG" ]]; then
+        config_exists=1
+    else
+        config_exists=0
+        return
+    fi
+
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+        local line="${raw%%#*}"
+        [[ -z "$line" ]] && continue
+
+        local key="${line%%=*}"
+        local val="${line#*=}"
+
+        case "$key" in
+            launcher) launcher_cmd="$val" ;;
+            terminal) terminal_cmd="$val" ;;
+            default)  default_cmd="$val" ;;
+        esac
+    done < "$CONFIG"
+}
+
+# --------------------------------------------------------------------
+# Config rules
+# --------------------------------------------------------------------
+match_config() {
+    local target="$1" mime="$2" major="$3" minor="$4" ext="$5" ftype="$6" is_url="$7"
+
+    [[ $config_exists -eq 1 ]] || return 1
+
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+        local line="${raw%%#*}"
+        [[ -z "$line" ]] && continue
+
+        local key="${line%%=*}"
+        local cmd="${line#*=}"
+
+        # URL patterns
+        if (( is_url )) && [[ "$key" == url:* ]]; then
+            local pat="${key#url:}"
+            _wildcard_match "$target" "$pat" && _run_cmd "$cmd" "$target" && return 0
+        fi
+
+        [[ "$key" == "mime:$mime" ]] && _run_cmd "$cmd" "$target" && return 0
+        [[ "$key" == "major:$major" ]] && _run_cmd "$cmd" "$target" && return 0
+        [[ "$key" == "minor:$minor" ]] && _run_cmd "$cmd" "$target" && return 0
+        [[ "$key" == "ext:$ext" ]]     && _run_cmd "$cmd" "$target" && return 0
+        [[ "$key" == "type:$ftype" ]]  && _run_cmd "$cmd" "$target" && return 0
+
+    done < "$CONFIG"
+
+    return 1
+}
+
+# --------------------------------------------------------------------
+# Desktop file support
+# --------------------------------------------------------------------
+desktop_dirs=(
+    "${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    "$HOME/.local/share/applications"
+    "/usr/local/share/applications"
+    "/usr/share/applications"
+)
+
+find_desktop_files() {
+    for d in "${desktop_dirs[@]}"; do
+        [[ -d "$d" ]] && find "$d" -maxdepth 2 -type f -name "*.desktop" 2>/dev/null
+    done
+}
+
+desktop_supports_mime() {
+    local desk="$1" mime="$2"
+    local list
+    list=$(grep -m1 '^MimeType=' "$desk" | cut -d= -f2- | tr ';' ' ')
+    [[ -z "$list" ]] && return 1
+    for m in $list; do [[ "$mime" == "$m" ]] && return 0; done
+    return 1
+}
+
+count_mimes() {
+    local desk="$1"
+    local list
+    list=$(grep -m1 '^MimeType=' "$desk" | cut -d= -f2- | tr ';' ' ')
+    [[ -z "$list" ]] && { echo 99999; return; }
+    wc -w <<< "$list"
+}
+
+parse_exec() {
+    local desk="$1" target="$2"
+    local raw
+    raw=$(grep -m1 '^Exec=' "$desk" | sed 's/^Exec=//')
+    [[ -z "$raw" ]] && return 1
+
+    raw="${raw//%f/$target}"
+    raw="${raw//%u/$target}"
+    raw="${raw//%F/$target}"
+    raw="${raw//%U/$target}"
+    raw="${raw//%%/%}"
+
+    raw=$(sed 's/%[a-zA-Z]//g' <<< "$raw")
+    echo "$raw"
+}
+
+wrap_terminal() {
+    local desk="$1" cmd="$2"
+    local flag
+    flag=$(grep -m1 '^Terminal=' "$desk" | cut -d= -f2)
+
+    [[ "$flag" != "true" ]] && { echo "$cmd"; return; }
+
+    if [[ -n "$terminal_cmd" ]]; then
+        echo "$terminal_cmd $cmd"
+    elif [[ -n "${TERMINAL:-}" ]]; then
+        echo "$TERMINAL -e $cmd"
+    else
+        echo "xterm -e $cmd"
+    fi
+}
+
+select_best_desktop() {
+    local mime="$1" target="$2"
+
+    local best=""
+    local best_count=99999
+
+    while IFS= read -r desk; do
+        [[ -z "$desk" ]] && continue
+        if desktop_supports_mime "$desk" "$mime"; then
+            local c
+            c=$(count_mimes "$desk")
+            (( c < best_count )) && { best="$desk"; best_count="$c"; }
+        fi
+    done < <(find_desktop_files)
+
+    [[ -z "$best" ]] && return 1
+
+    local cmd
+    cmd=$(parse_exec "$best" "$target") || return 1
+    wrap_terminal "$best" "$cmd"
+}
+
+# --------------------------------------------------------------------
+# Launcher fallback
+# --------------------------------------------------------------------
+fallback_open() {
+    local target="$1"
+
+    if [[ -n "$launcher_cmd" ]]; then
+        if [[ "$launcher_cmd" == *"{target}"* ]]; then
+            _run_cmd "$launcher_cmd" "$target"
+        else
+            eval "$launcher_cmd" "\"$target\""
+        fi
+        return 0
+    fi
+
+if command -v xdg-open >/dev/null; then
+    xdg-open "$target" >/dev/null
+    return 0
+fi
+
+if command -v gio >/dev/null; then
+    gio open "$target" >/dev/null
+    return 0
+fi
+
+    return 1
+}
+
+# --------------------------------------------------------------------
+# MAIN
+# --------------------------------------------------------------------
+main() {
+    (( $# == 1 )) || { echo "Usage: yaxo <file|url>"; exit 2; }
+
+    parse_config_meta
+
+    local target="$1" is_url=0
+    local mime="" major="" minor="" ext="" ftype=""
+
+    if [[ "$target" =~ ^https?:// ]]; then
+        is_url=1
+        mime="x-scheme-handler/${target%%:*}"
+    else
+        mime="$(_get_mime "$target")"
+        major="$(get_major "$mime")"
+        minor="$(get_minor "$mime")"
+        ext="$(get_ext "$target")"
+        ftype="$(get_type "$target")"
+    fi
+
+    # 1) Config rules
+    match_config "$target" "$mime" "$major" "$minor" "$ext" "$ftype" "$is_url" && exit 0
+
+    # 2) Desktop handlers
+    if cmd=$(select_best_desktop "$mime" "$target" 2>/dev/null); then
+        eval "$cmd" &
+        exit 0
+    fi
+
+    # 3) default=
+    if [[ -n "$default_cmd" ]]; then
+        _run_cmd "$default_cmd" "$target" && exit 0
+    fi
+
+    # 4) launcher=
+    if fallback_open "$target"; then
+        exit 0
+    fi
+
+    log_error "No handler found for '$target'"
+    exit 1
+}
+
+main "$@"

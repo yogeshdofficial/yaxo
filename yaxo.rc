@@ -1,0 +1,32 @@
+# Open specific MIME
+mime:image/jpeg = feh {target}
+mime:text/html = firefox {target}
+
+# Major MIME
+major:image = imv {target}
+major:video = mpv {target}
+
+# Minor MIME
+minor:png = feh {target}
+minor:javascript = code {target}
+
+# File extensions
+ext:pdf = evince {target}
+ext:js = code {target}
+
+# File types
+type:directory = nautilus {target}
+type:executable = alacritty -e {target}
+
+# URL rules
+url:*github.com* = firefox {target}
+url:*youtube.com* = mpv {target}
+
+# Launcher fallback
+launcher = rofi -show drun
+
+# Terminal for desktop Terminal=true
+terminal = alacritty -e
+
+# Last fallback
+default = xdg-open {target}
