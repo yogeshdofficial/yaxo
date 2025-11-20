@@ -26,20 +26,20 @@ A modern, deterministic, fully configurable replacement for `xdg-open`.
 
 # 📦 Installation
 
-### Install to `~/bin` (recommended)
+### Install to `~/.local/bin` (recommended)
 
 ```bash
 git clone https://github.com/yogeshdofficial/yaxo.git
 cd yaxo
-mkdir -p ~/bin
-cp yaxo ~/bin/
-chmod +x ~/bin/yaxo
+mkdir -p ~/.local/bin
+cp yaxo ~/.local/bin/
+chmod +x ~/.local/bin/yaxo
 ```
 
 Add to PATH:
 
 ```bash
-echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 ```
 
 ---
